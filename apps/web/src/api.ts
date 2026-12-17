@@ -260,7 +260,12 @@ export interface Action {
   params: Record<string, unknown>;
   state: "scheduled" | "pending" | "clean" | "breaks";
   reconciledAt: string | null;
-  snapshot: { ledger: number; takenAt: string; holderCount: number } | null;
+  snapshot: {
+    ledger: number;
+    takenAt: string;
+    holderCount: number;
+    holders?: Array<{ address: string; units: string }>;
+  } | null;
   result: {
     reconciledThrough: string | null;
     warnings: string[];
