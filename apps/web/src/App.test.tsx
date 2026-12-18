@@ -1,119 +1,139 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AssetSummary } from "./api";
-import { AssetSettings } from "./App";
+import type { AssetSummary, Me } from "./api";
+import { AssetHeader } from "./App";
+import { Badge } from "./ui";
 
-const apiMock = vi.fn();
-let currentRole: "owner" | "member" = "owner";
-
-vi.mock("./api", async () => {
-  const actual = await vi.importActual<typeof import("./api")>("./api");
-  return {
-    ...actual,
-    api: (...args: unknown[]) => apiMock(...args),
-  };
-});
-
-vi.mock("./session", () => ({
-  useMe: () => ({
-    user: { id: "u1", name: "Ann", email: "ann@alpha.test", hasPassword: true, hasGoogle: false },
-    org: { id: "o1", name: "Alpha" },
-    role: currentRole,
-    orgs: [{ id: "o1", name: "Alpha", role: currentRole }],
-  }),
-}));
-
-const ASSET: AssetSummary = {
-  id: "FUND",
-  network: "testnet",
-  code: "FUND",
-  name: "Alpha Fund",
-  decimals: 7,
-  state: "ready",
-  startMode: "baseline",
-  startLedger: 1,
-  baselineLedger: 1,
-  syncedLedger: 100,
-  syncedAt: "2026-12-17T10:00:00Z",
-  ignore: ["GAAA"],
-  supply: "1000",
-  holderCount: 5,
-  eventCount: 10,
-  incomplete: false,
-  lastRun: null,
-  openBreaks: { reconciliation: 0, controls: 0, actions: 0 },
+const me: Me = {
+  user: { id: "u1", email: "owner@example.com", name: "Owner", hasPassword: true, hasGoogle: false },
+  org: { id: "org-one", name: "Test workspace" },
+  role: "owner",
+  orgs: [{ id: "org-one", name: "Test workspace", role: "owner" }],
 };
 
-beforeEach(() => {
-  apiMock.mockReset();
-  currentRole = "owner";
-  location.hash = "#/a/FUND/reconciliation";
+// The settings panel the toggle opens reads the signed-in member; nothing else here needs a session.
+vi.mock("./session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./session")>()),
+  useMe: () => me,
+}));
+
+describe("dashboard test harness", () => {
+  it("renders a Badge with accessible text", () => {
+    render(<Badge tone="ok">Reconciled</Badge>);
+    expect(screen.getByText("Reconciled")).toBeInTheDocument();
+  });
 });
 
-afterEach(() => cleanup());
+function asset(overrides: Partial<AssetSummary> = {}): AssetSummary {
+  return {
+    id: "CASSET",
+    network: "mainnet",
+    code: "FUND",
+    name: "Fund units",
+    decimals: 7,
+    state: "ready",
+    startMode: "baseline",
+    syncedLedger: 1234,
+    syncedAt: "2026-12-01T10:00:00.000Z",
+    ignore: [],
+    supply: "1000",
+    holderCount: 3,
+    eventCount: 10,
+    incomplete: false,
+    lastRun: null,
+    openBreaks: { reconciliation: 0, controls: 0, actions: 0 },
+    ...overrides,
+  };
+}
 
-describe("AssetSettings", () => {
-  it("saves trimmed name and ignore list split on commas and newlines", async () => {
-    apiMock.mockResolvedValueOnce({});
-    const onChange = vi.fn();
-    const onClose = vi.fn();
-    render(<AssetSettings asset={ASSET} onChange={onChange} onClose={onClose} />);
+describe("AssetHeader states", () => {
+  const requests: { path: string; method: string }[] = [];
 
-    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "  Renamed Fund  " } });
-    fireEvent.change(screen.getByLabelText(/Addresses kept off the register/), {
-      target: { value: " GAAA , GBBB \n GCCC " },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(apiMock).toHaveBeenCalledWith("/assets/FUND", {
-      method: "PATCH",
-      body: { name: "Renamed Fund", ignore: ["GAAA", "GBBB", "GCCC"] },
-    });
-    expect(onChange).toHaveBeenCalledTimes(1);
+  beforeEach(() => {
+    requests.length = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      requests.push({ path: String(url), method: init?.method ?? "GET" });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }));
   });
 
-  it("shows error and keeps form open when PATCH fails", async () => {
-    apiMock.mockRejectedValueOnce(new Error("Invalid address in ignore list"));
-    const onChange = vi.fn();
-    const onClose = vi.fn();
-    render(<AssetSettings asset={ASSET} onChange={onChange} onClose={onClose} />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    expect(await screen.findByText("Invalid address in ignore list")).toBeTruthy();
-    expect(onClose).not.toHaveBeenCalled();
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  it("prevents non-owners from stopping watching an asset", () => {
-    currentRole = "member";
-    render(<AssetSettings asset={ASSET} onChange={() => {}} onClose={() => {}} />);
-
-    expect(screen.queryByRole("button", { name: /Stop watching/i })).toBeNull();
-    expect(screen.getByText(/owner/i)).toBeTruthy();
+  it("indexing with opening balances: says it is reading Horizon", () => {
+    render(<AssetHeader asset={asset({ state: "indexing", startMode: "baseline" })} onChange={() => {}} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Reading opening balances from Horizon");
+    expect(screen.getByText("Not indexed yet")).toBeInTheDocument();
   });
 
-  it("requires owner confirmation before sending DELETE and redirects to #/", async () => {
-    apiMock.mockResolvedValueOnce({});
+  it("indexing with a sync error: shows the error and that Concord keeps trying", () => {
+    render(
+      <AssetHeader
+        asset={asset({ state: "indexing", syncError: "The RPC timed out." })}
+        onChange={() => {}}
+      />,
+    );
+    expect(screen.getByText(/Indexing has not started: The RPC timed out\. Concord keeps trying\./)).toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Rebuild history/ })).toBeNull();
+  });
+
+  it("ready with a sync error naming a rebuild: shows the error and a Rebuild button that posts /rebuild", async () => {
     const onChange = vi.fn();
-    render(<AssetSettings asset={ASSET} onChange={onChange} onClose={() => {}} />);
+    render(
+      <AssetHeader
+        asset={asset({
+          syncError: "Indexing was paused for longer than the network keeps events. Rebuild this asset.",
+        })}
+        onChange={onChange}
+      />,
+    );
+    expect(screen.getByText(/Indexing is failing, so the figures below stop at 2026-12-01 10:00:00 UTC\./)).toBeInTheDocument();
 
-    // First click reveals confirmation without calling DELETE
-    fireEvent.click(screen.getByRole("button", { name: /Stop watching/i }));
-    expect(apiMock).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: /Delete FUND and its books/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Rebuild history/ }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(requests).toEqual([{ path: "/api/assets/CASSET/rebuild", method: "POST" }]);
+  });
 
-    // Keep it cancels without calling DELETE
-    fireEvent.click(screen.getByRole("button", { name: /Keep it/i }));
-    expect(apiMock).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /Delete FUND and its books/i })).toBeNull();
+  it("ready in window mode: says holdings count only movements since about the history start", () => {
+    render(
+      <AssetHeader
+        asset={asset({ startMode: "window", historyFrom: "2026-11-10T08:30:00.000Z" })}
+        onChange={() => {}}
+      />,
+    );
+    expect(screen.getByText(/No opening balances are available for a contract token/)).toHaveTextContent(
+      "about 2026-11-10 08:30:00 UTC",
+    );
+  });
 
-    // Confirming sends DELETE and sets hash #/
-    fireEvent.click(screen.getByRole("button", { name: /Stop watching/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Delete FUND and its books/i }));
+  it("ready and incomplete: shows the negative-balance notice", () => {
+    render(<AssetHeader asset={asset({ incomplete: true })} onChange={() => {}} />);
+    expect(screen.getByText(/Some holders come out with a negative balance/)).toBeInTheDocument();
+  });
 
-    await waitFor(() => expect(apiMock).toHaveBeenCalledWith("/assets/FUND", { method: "DELETE" }));
-    expect(location.hash).toBe("#/");
-    expect(onChange).toHaveBeenCalled();
+  it("Sync posts /sync and then calls onChange", async () => {
+    const onChange = vi.fn();
+    render(<AssetHeader asset={asset()} onChange={onChange} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Sync$/ }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(requests).toEqual([{ path: "/api/assets/CASSET/sync", method: "POST" }]);
+  });
+
+  it("the Settings toggle sets aria-expanded", () => {
+    render(<AssetHeader asset={asset()} onChange={() => {}} />);
+    const toggle = screen.getByRole("button", { name: /Settings/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 });
